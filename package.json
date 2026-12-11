@@ -1,0 +1,10 @@
+{
+  "name": "sms-breezy-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Breezy MCP for Sandwich Montessori School.",
+  "type": "module",
+  "devDependencies": {
+    "@netlify/functions": "^3.0.0"
+  }
+}
