@@ -1,7 +1,7 @@
 # Rules the daily run must follow
 
-These are enforced in `mcp.mts` by `TERMINAL_STAGES`, and repeated here so the
-reasoning survives.
+These are enforced in `mcp.mts` by `TERMINAL_STAGES` and `DECISION_STAGES`, and
+repeated here so the reasoning survives.
 
 ## Never move anyone out of a terminal stage
 
@@ -24,3 +24,19 @@ Below the bar means Holding. Disqualified is only ever set by a person.
 
 A candidate with `scored_count` of zero is never moved, whatever stage they are
 in. No rating means nobody has interviewed them yet.
+
+## Never move anyone to Hired
+
+Hiring is decided by the team in the candidate review meeting, with Ken in the
+room. No score makes that decision.
+
+This is enforced twice. `Candidate Review` is in `DECISION_STAGES`, so anyone
+sitting there is reported as `decide` and never appears in `ready_to_advance`.
+And `breezy_move_candidate` refuses a `stage_id` of `hired` outright, whatever
+the candidate scored and whatever stage they are coming from, so a later change
+to the pipeline cannot open a new route to it.
+
+Added 11 Dec 2026, after the review queue was found offering to advance two real
+candidates out of Candidate Review, one at 75% and one at 100%. The next stage
+after Candidate Review is Hired, so a scheduled daily run would have hired both
+of them without a meeting ever happening.
