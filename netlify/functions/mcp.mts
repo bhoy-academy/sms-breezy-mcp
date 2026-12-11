@@ -8,7 +8,7 @@
 // ============================================================================
 
 // ---------------------------- CONFIG ----------------------------------------
-const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.4.0" };
+const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.5.0" };
 
 const API_BASE = "https://api.breezy.hr/v3";
 
@@ -410,7 +410,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_move_candidate",
       description:
-        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Check breezy_review_queue first, and never move anyone whose action is skip, wait or decide.",
+        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Check breezy_review_queue first, and never move anyone whose action is skip, wait or decide. Moving anyone to Hired is refused outright: that is the team's decision and is done by hand in Breezy.",
       inputSchema: {
         type: "object",
         properties: {
@@ -432,6 +432,18 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       // built-in ones as strings. Send each back in the shape Breezy keeps it.
       const raw = String(args?.stage_id ?? "").trim();
       if (!raw) return { moved: false, error: "stage_id is required" };
+
+      // Hard stop. Hiring is a decision the team makes in the candidate review
+      // meeting, and nothing automated gets to make it. This refusal stands
+      // whatever the candidate scored and whatever stage they are coming from.
+      if (raw.toLowerCase() === "hired") {
+        return {
+          moved: false,
+          refused: true,
+          error:
+            "This connector never moves anyone to Hired. Hiring is the team's decision, made in the candidate review meeting with Ken. Once they have decided, move the candidate by hand in Breezy.",
+        };
+      }
       const stageId: any = /^\d+$/.test(raw) ? Number(raw) : raw;
 
       const base = `/company/${cid}/position/${args.position_id}/candidate/${args.candidate_id}`;
@@ -523,6 +535,7 @@ export default async (req: Request, context?: any) => {
       passMark: PASS_MARK,
       terminalStages: Array.from(TERMINAL_STAGES),
       decisionStages: Array.from(DECISION_STAGES),
+      neverMovesTo: ["hired"],
       tools: Object.keys(TOOLS),
       env: envStatus,
       endpointLocked: !!env("MCP_PATH_TOKEN"),
