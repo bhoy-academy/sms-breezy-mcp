@@ -8,7 +8,7 @@
 // ============================================================================
 
 // ---------------------------- CONFIG ----------------------------------------
-const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.1.0" };
+const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.2.0" };
 
 const API_BASE = "https://api.breezy.hr/v3";
 
@@ -20,6 +20,11 @@ const REQUIRED_ENV = [TOKEN_ENV, COMPANY_ENV];
 // The school's bar. A candidate at or above this advances; below it they go to
 // Holding rather than being disqualified.
 const PASS_MARK = 70;
+
+// End states. A candidate here keeps whatever rating they had when they were
+// last considered, so scoring them again would drag hired and rejected people
+// back into the pipeline. See SAFETY.md.
+const TERMINAL_STAGES = new Set(["hired", "disqualified", "holding"]);
 // ----------------------------------------------------------------------------
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -92,22 +97,30 @@ function readOverall(c: any) {
     average_score: avg,
     score_percent: avg === null ? null : Math.round(avg * 10 * 10) / 10,
     ratings: counts,
-    raters: Object.fromEntries(
-      BUCKETS.map((b) => [b, Array.isArray(o[b]) ? o[b] : []]).filter(
-        ([, v]) => (v as any[]).length > 0,
-      ),
-    ),
   };
 }
 
-function verdict(pct: number | null, scoredCount: number) {
+function stageName(c: any): string {
+  return String(c?.stage?.name ?? c?.stage ?? "");
+}
+
+function verdict(pct: number | null, scoredCount: number, stage: string) {
+  if (TERMINAL_STAGES.has(stage.trim().toLowerCase())) {
+    return {
+      action: "skip",
+      why: `${stage} is an end state. Nobody is moved out of it by score; that is a decision for the Monday review.`,
+    };
+  }
   if (scoredCount === 0 || pct === null) {
     return { action: "wait", why: "Nobody has rated this candidate yet." };
   }
   if (pct >= PASS_MARK) {
     return { action: "advance", why: `${pct}% is at or above the ${PASS_MARK}% bar.` };
   }
-  return { action: "hold", why: `${pct}% is below the ${PASS_MARK}% bar, so this is a move to Holding, not a rejection.` };
+  return {
+    action: "hold",
+    why: `${pct}% is below the ${PASS_MARK}% bar, so this is a move to Holding, not a rejection.`,
+  };
 }
 // ----------------------------------------------------------------------------
 
@@ -167,7 +180,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     },
     run: async (args: any) => {
       const cid = companyId();
-      const candidates = [
+      const paths = [
         `/company/${cid}/position/${args.position_id}/pipeline`,
         `/company/${cid}/position/${args.position_id}/stages`,
         args?.pipeline_id ? `/company/${cid}/pipeline/${args.pipeline_id}` : null,
@@ -175,7 +188,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       ].filter(Boolean) as string[];
 
       const attempts: any[] = [];
-      for (const p of candidates) {
+      for (const p of paths) {
         const r = await api(p);
         attempts.push({ path: p, status: r.status });
         if (!r.ok) continue;
@@ -196,7 +209,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_candidates",
       description:
-        "List candidates on one position with their current stage, overall rating percentage and what to do with them. This is the quickest way to see the whole board at once.",
+        "List candidates on one position with their current stage, overall rating percentage and what to do with them.",
       inputSchema: {
         type: "object",
         properties: {
@@ -216,15 +229,16 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       if (!Array.isArray(list)) return r.data;
       return list.map((c: any) => {
         const o = readOverall(c);
+        const st = stageName(c);
         return {
           id: c._id || c.id,
           name: c.name,
           email: c.email_address || c.email,
-          stage: c.stage?.name || c.stage,
+          stage: st,
           stage_id: c.stage?._id || c.stage_id,
           scored_count: o.scored_count,
           score_percent: o.score_percent,
-          verdict: verdict(o.score_percent, o.scored_count).action,
+          verdict: verdict(o.score_percent, o.scored_count, st).action,
           updated: c.updated_date || c.updated,
         };
       });
@@ -235,7 +249,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_candidate",
       description:
-        "Full raw record for one candidate, including their application answers, resume, work history and overall rating. Use breezy_candidate_score when you only want the number.",
+        "Full raw record for one candidate, including their application answers, resume, work history and overall rating.",
       inputSchema: {
         type: "object",
         properties: {
@@ -256,7 +270,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_candidate_score",
       description:
-        "A candidate's overall rating as a percentage, and whether it clears the school's 70 percent bar. Breezy's scale runs very poor 0, poor 25, neutral 50, thumbs up 75, two thumbs up 100, averaged across everyone who rated. Returns a 'wait' verdict when nobody has rated yet.",
+        "A candidate's overall rating as a percentage, and whether it clears the school's 70 percent bar. Breezy's scale runs very poor 0, poor 25, neutral 50, thumbs up 75, two thumbs up 100, averaged across everyone who rated. Returns 'wait' when nobody has rated, and 'skip' when the candidate is in an end state.",
       inputSchema: {
         type: "object",
         properties: {
@@ -271,16 +285,17 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       if (!r.ok) return { httpStatus: r.status, error: r.data };
       const c = r.data || {};
       const o = readOverall(c);
+      const st = stageName(c);
       return {
         candidate_id: args.candidate_id,
         name: c.name,
-        stage: c.stage?.name || c.stage,
+        stage: st,
         stage_id: c.stage?._id || c.stage_id,
         scored_count: o.scored_count,
         score_percent: o.score_percent,
         ratings: o.ratings,
         pass_mark: PASS_MARK,
-        ...verdict(o.score_percent, o.scored_count),
+        ...verdict(o.score_percent, o.scored_count, st),
       };
     },
   },
@@ -289,7 +304,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_review_queue",
       description:
-        "Across every published position, list the candidates who have been rated and are therefore ready to move, plus anyone still waiting on a rating. This is the one call to make on a daily run before moving anybody.",
+        "Across every published position, list who is ready to advance, who should drop to Holding, and who is still waiting on a rating. Candidates already in Hired, Disqualified or Holding are reported separately and never proposed for a move. This is the one call to make on a daily run before moving anybody.",
       inputSchema: { type: "object", properties: {} },
     },
     run: async () => {
@@ -297,6 +312,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       if (!pr.ok) return { httpStatus: pr.status, error: pr.data };
       const positions = Array.isArray(pr.data) ? pr.data : pr.data?.positions || [];
       const out: any[] = [];
+      const errors: any[] = [];
       for (const p of positions) {
         const pid = p._id || p.id;
         const cr = await api(
@@ -304,19 +320,20 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
           { page_size: 100 },
         );
         if (!cr.ok) {
-          out.push({ position: p.name, error: cr.data });
+          errors.push({ position: p.name, status: cr.status, error: cr.data });
           continue;
         }
         const list = Array.isArray(cr.data) ? cr.data : cr.data?.candidates || [];
         for (const c of list) {
           const o = readOverall(c);
-          const v = verdict(o.score_percent, o.scored_count);
+          const st = stageName(c);
+          const v = verdict(o.score_percent, o.scored_count, st);
           out.push({
             position: p.name,
             position_id: pid,
             candidate_id: c._id || c.id,
             name: c.name,
-            stage: c.stage?.name || c.stage,
+            stage: st,
             stage_id: c.stage?._id || c.stage_id,
             scored_count: o.scored_count,
             score_percent: o.score_percent,
@@ -330,6 +347,8 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
         ready_to_advance: out.filter((x) => x.action === "advance"),
         ready_to_hold: out.filter((x) => x.action === "hold"),
         waiting_on_a_rating: out.filter((x) => x.action === "wait"),
+        in_an_end_state: out.filter((x) => x.action === "skip"),
+        errors,
       };
     },
   },
@@ -362,7 +381,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_move_candidate",
       description:
-        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Check the score first with breezy_candidate_score or breezy_review_queue.",
+        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Check breezy_review_queue first, and never move anyone whose action is skip or wait.",
       inputSchema: {
         type: "object",
         properties: {
@@ -453,6 +472,7 @@ export default async (req: Request, context?: any) => {
       status: "ok",
       transport: "streamable-http (POST JSON-RPC to this path)",
       passMark: PASS_MARK,
+      terminalStages: Array.from(TERMINAL_STAGES),
       tools: Object.keys(TOOLS),
       env: envStatus,
       endpointLocked: !!env("MCP_PATH_TOKEN"),
