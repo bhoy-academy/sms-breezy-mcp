@@ -3,12 +3,12 @@
 // Netlify serverless function, zero dependencies.
 // Speaks the MCP "Streamable HTTP" transport: POST JSON-RPC to this path.
 //
-// Purpose: let Claude read Breezy scorecards and move candidates between
+// Purpose: let Claude read Breezy candidate ratings and move candidates between
 // pipeline stages, so team leads only have to interview and score.
 // ============================================================================
 
 // ---------------------------- CONFIG ----------------------------------------
-const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.0.0" };
+const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.1.0" };
 
 const API_BASE = "https://api.breezy.hr/v3";
 
@@ -16,6 +16,10 @@ const API_BASE = "https://api.breezy.hr/v3";
 const TOKEN_ENV = "BREEZY_TOKEN";
 const COMPANY_ENV = "BREEZY_COMPANY_ID";
 const REQUIRED_ENV = [TOKEN_ENV, COMPANY_ENV];
+
+// The school's bar. A candidate at or above this advances; below it they go to
+// Holding rather than being disqualified.
+const PASS_MARK = 70;
 // ----------------------------------------------------------------------------
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -60,58 +64,55 @@ async function api(
   return { status: res.status, ok: res.ok, data };
 }
 
-// Breezy scorecards rate each criterion on a five point scale. The API returns
-// these as numbers; this maps whatever shape comes back to 1..5 so the gate can
-// be expressed as a plain percentage.
-function ratingToNumber(v: any): number | null {
-  if (v === null || v === undefined) return null;
-  if (typeof v === "number") {
-    if (v >= 1 && v <= 5) return v;          // already 1..5
-    if (v >= -2 && v <= 2) return v + 3;     // -2..2 scale
-    return null;
-  }
-  const s = String(v).toLowerCase().trim();
-  const words: Record<string, number> = {
-    "strong_no": 1, "strong no": 1, "definitely_no": 1, "double_thumbs_down": 1,
-    "no": 2, "thumbs_down": 2,
-    "neutral": 3, "mixed": 3, "maybe": 3,
-    "yes": 4, "thumbs_up": 4,
-    "strong_yes": 5, "strong yes": 5, "definitely_yes": 5, "double_thumbs_up": 5,
+// ---------------------------- SCORING ---------------------------------------
+// Breezy puts the overall candidate rating on the candidate record, like this:
+//
+//   overall_score: {
+//     very_good: [], good: ["<user id>"], neutral: [], poor: [], very_poor: [],
+//     scored_count: 1, average_score: 7.5, score: 1
+//   }
+//
+// average_score runs 0 to 10, where very poor is 0, poor 2.5, neutral 5,
+// good 7.5 and very good 10. Multiply by ten for a percentage, so neutral is
+// 50 percent and a thumbs up is 75 percent. It is null until somebody rates.
+//
+// Breezy does NOT expose the individual scorecard criteria through the API.
+// Those still guide the interview and remain visible in Breezy for the record,
+// but the gate below runs on this overall rating.
+
+const BUCKETS = ["very_good", "good", "neutral", "poor", "very_poor"] as const;
+
+function readOverall(c: any) {
+  const o = c?.overall_score || {};
+  const avg = typeof o.average_score === "number" ? o.average_score : null;
+  const counts: Record<string, number> = {};
+  for (const b of BUCKETS) counts[b] = Array.isArray(o[b]) ? o[b].length : 0;
+  return {
+    scored_count: typeof o.scored_count === "number" ? o.scored_count : 0,
+    average_score: avg,
+    score_percent: avg === null ? null : Math.round(avg * 10 * 10) / 10,
+    ratings: counts,
+    raters: Object.fromEntries(
+      BUCKETS.map((b) => [b, Array.isArray(o[b]) ? o[b] : []]).filter(
+        ([, v]) => (v as any[]).length > 0,
+      ),
+    ),
   };
-  if (s in words) return words[s];
-  const n = Number(s);
-  if (!Number.isNaN(n)) return ratingToNumber(n);
-  return null;
 }
 
-// Walks an arbitrary scorecard payload and pulls out every numeric rating.
-function collectRatings(node: any, out: number[] = []): number[] {
-  if (node === null || node === undefined) return out;
-  if (Array.isArray(node)) {
-    for (const item of node) collectRatings(item, out);
-    return out;
+function verdict(pct: number | null, scoredCount: number) {
+  if (scoredCount === 0 || pct === null) {
+    return { action: "wait", why: "Nobody has rated this candidate yet." };
   }
-  if (typeof node === "object") {
-    for (const [k, v] of Object.entries(node)) {
-      const key = k.toLowerCase();
-      if (
-        (key === "rating" || key === "score" || key === "value" || key === "result") &&
-        (typeof v === "number" || typeof v === "string")
-      ) {
-        const n = ratingToNumber(v);
-        if (n !== null) out.push(n);
-      } else {
-        collectRatings(v, out);
-      }
-    }
+  if (pct >= PASS_MARK) {
+    return { action: "advance", why: `${pct}% is at or above the ${PASS_MARK}% bar.` };
   }
-  return out;
+  return { action: "hold", why: `${pct}% is below the ${PASS_MARK}% bar, so this is a move to Holding, not a rejection.` };
 }
+// ----------------------------------------------------------------------------
 
-function scorePercent(ratings: number[]): number | null {
-  if (!ratings.length) return null;
-  const total = ratings.reduce((a, b) => a + b, 0);
-  return Math.round((total / (ratings.length * 5)) * 1000) / 10;
+async function getCandidate(positionId: string, candidateId: string) {
+  return api(`/company/${companyId()}/position/${positionId}/candidate/${candidateId}`);
 }
 
 // ------------------------------ TOOLS ---------------------------------------
@@ -151,21 +152,43 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_stages",
       description:
-        "List the pipeline stages for one position, with the stage id and name. You need a stage id to move a candidate.",
+        "List the pipeline stages for one position, with the stage id and name. You need a stage id to move a candidate. Breezy has moved this endpoint around, so this tries a few paths and reports which one worked.",
       inputSchema: {
         type: "object",
         properties: {
           position_id: { type: "string", description: "The Breezy position id." },
+          pipeline_id: {
+            type: "string",
+            description: "Optional. The pipeline id from breezy_positions, which makes the lookup more reliable.",
+          },
         },
         required: ["position_id"],
       },
     },
     run: async (args: any) => {
-      const r = await api(`/company/${companyId()}/position/${args.position_id}/pipeline`);
-      if (!r.ok) return { httpStatus: r.status, error: r.data };
-      const stages = r.data?.stages || r.data;
-      if (!Array.isArray(stages)) return r.data;
-      return stages.map((s: any) => ({ id: s._id || s.id, name: s.name, type: s.type }));
+      const cid = companyId();
+      const candidates = [
+        `/company/${cid}/position/${args.position_id}/pipeline`,
+        `/company/${cid}/position/${args.position_id}/stages`,
+        args?.pipeline_id ? `/company/${cid}/pipeline/${args.pipeline_id}` : null,
+        `/company/${cid}/pipelines`,
+      ].filter(Boolean) as string[];
+
+      const attempts: any[] = [];
+      for (const p of candidates) {
+        const r = await api(p);
+        attempts.push({ path: p, status: r.status });
+        if (!r.ok) continue;
+        const stages = r.data?.stages || (Array.isArray(r.data) ? r.data : null);
+        if (Array.isArray(stages)) {
+          return {
+            source: p,
+            stages: stages.map((s: any) => ({ id: s._id || s.id, name: s.name, type: s.type })),
+          };
+        }
+        return { source: p, raw: r.data };
+      }
+      return { error: "No stage endpoint responded", attempts };
     },
   },
 
@@ -173,7 +196,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_candidates",
       description:
-        "List candidates on one position. Returns each candidate's id, name, current stage and when they last moved.",
+        "List candidates on one position with their current stage, overall rating percentage and what to do with them. This is the quickest way to see the whole board at once.",
       inputSchema: {
         type: "object",
         properties: {
@@ -191,15 +214,20 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       if (!r.ok) return { httpStatus: r.status, error: r.data };
       const list = Array.isArray(r.data) ? r.data : r.data?.candidates || r.data;
       if (!Array.isArray(list)) return r.data;
-      return list.map((c: any) => ({
-        id: c._id || c.id,
-        name: c.name,
-        email: c.email_address || c.email,
-        stage: c.stage?.name || c.stage,
-        stage_id: c.stage?._id || c.stage_id,
-        updated: c.updated_date || c.updated,
-        created: c.creation_date || c.created,
-      }));
+      return list.map((c: any) => {
+        const o = readOverall(c);
+        return {
+          id: c._id || c.id,
+          name: c.name,
+          email: c.email_address || c.email,
+          stage: c.stage?.name || c.stage,
+          stage_id: c.stage?._id || c.stage_id,
+          scored_count: o.scored_count,
+          score_percent: o.score_percent,
+          verdict: verdict(o.score_percent, o.scored_count).action,
+          updated: c.updated_date || c.updated,
+        };
+      });
     },
   },
 
@@ -207,7 +235,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_candidate",
       description:
-        "Full record for one candidate, including whatever scorecard data Breezy returns. Use breezy_candidate_score for the computed percentage.",
+        "Full raw record for one candidate, including their application answers, resume, work history and overall rating. Use breezy_candidate_score when you only want the number.",
       inputSchema: {
         type: "object",
         properties: {
@@ -218,9 +246,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       },
     },
     run: async (args: any) => {
-      const r = await api(
-        `/company/${companyId()}/position/${args.position_id}/candidate/${args.candidate_id}`,
-      );
+      const r = await getCandidate(args.position_id, args.candidate_id);
       if (!r.ok) return { httpStatus: r.status, error: r.data };
       return r.data;
     },
@@ -230,7 +256,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_candidate_score",
       description:
-        "Work out a candidate's scorecard percentage. Breezy rates each criterion on a five point scale, so this returns the average as a percentage of 100. The school's bar is 70 percent or better to advance; below that goes to Holding. Returns null when nobody has scored them yet.",
+        "A candidate's overall rating as a percentage, and whether it clears the school's 70 percent bar. Breezy's scale runs very poor 0, poor 25, neutral 50, thumbs up 75, two thumbs up 100, averaged across everyone who rated. Returns a 'wait' verdict when nobody has rated yet.",
       inputSchema: {
         type: "object",
         properties: {
@@ -241,26 +267,69 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
       },
     },
     run: async (args: any) => {
-      const r = await api(
-        `/company/${companyId()}/position/${args.position_id}/candidate/${args.candidate_id}`,
-      );
+      const r = await getCandidate(args.position_id, args.candidate_id);
       if (!r.ok) return { httpStatus: r.status, error: r.data };
       const c = r.data || {};
-      const source = c.scorecards ?? c.scorecard ?? c.feedback ?? c;
-      const ratings = collectRatings(source);
-      const pct = scorePercent(ratings);
+      const o = readOverall(c);
       return {
         candidate_id: args.candidate_id,
         name: c.name,
         stage: c.stage?.name || c.stage,
-        ratings_found: ratings.length,
-        ratings,
-        score_percent: pct,
-        meets_bar: pct === null ? null : pct >= 70,
-        note:
-          ratings.length === 0
-            ? "No ratings found on this candidate. Either nobody has filled the scorecard in yet, or the API returns scorecards on a different endpoint. Try breezy_candidate to inspect the raw record."
-            : undefined,
+        stage_id: c.stage?._id || c.stage_id,
+        scored_count: o.scored_count,
+        score_percent: o.score_percent,
+        ratings: o.ratings,
+        pass_mark: PASS_MARK,
+        ...verdict(o.score_percent, o.scored_count),
+      };
+    },
+  },
+
+  breezy_review_queue: {
+    def: {
+      name: "breezy_review_queue",
+      description:
+        "Across every published position, list the candidates who have been rated and are therefore ready to move, plus anyone still waiting on a rating. This is the one call to make on a daily run before moving anybody.",
+      inputSchema: { type: "object", properties: {} },
+    },
+    run: async () => {
+      const pr = await api(`/company/${companyId()}/positions`, { state: "published" });
+      if (!pr.ok) return { httpStatus: pr.status, error: pr.data };
+      const positions = Array.isArray(pr.data) ? pr.data : pr.data?.positions || [];
+      const out: any[] = [];
+      for (const p of positions) {
+        const pid = p._id || p.id;
+        const cr = await api(
+          `/company/${companyId()}/position/${pid}/candidates`,
+          { page_size: 100 },
+        );
+        if (!cr.ok) {
+          out.push({ position: p.name, error: cr.data });
+          continue;
+        }
+        const list = Array.isArray(cr.data) ? cr.data : cr.data?.candidates || [];
+        for (const c of list) {
+          const o = readOverall(c);
+          const v = verdict(o.score_percent, o.scored_count);
+          out.push({
+            position: p.name,
+            position_id: pid,
+            candidate_id: c._id || c.id,
+            name: c.name,
+            stage: c.stage?.name || c.stage,
+            stage_id: c.stage?._id || c.stage_id,
+            scored_count: o.scored_count,
+            score_percent: o.score_percent,
+            action: v.action,
+            why: v.why,
+          });
+        }
+      }
+      return {
+        pass_mark: PASS_MARK,
+        ready_to_advance: out.filter((x) => x.action === "advance"),
+        ready_to_hold: out.filter((x) => x.action === "hold"),
+        waiting_on_a_rating: out.filter((x) => x.action === "wait"),
       };
     },
   },
@@ -275,7 +344,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
         properties: {
           path: {
             type: "string",
-            description: "For example /company/abc123/position/def456/candidate/ghi789/scorecards",
+            description: "For example /company/abc123/position/def456/candidates",
           },
         },
         required: ["path"],
@@ -293,7 +362,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_move_candidate",
       description:
-        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Always check the score first.",
+        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Check the score first with breezy_candidate_score or breezy_review_queue.",
       inputSchema: {
         type: "object",
         properties: {
@@ -383,6 +452,7 @@ export default async (req: Request, context?: any) => {
       server: SERVER_INFO,
       status: "ok",
       transport: "streamable-http (POST JSON-RPC to this path)",
+      passMark: PASS_MARK,
       tools: Object.keys(TOOLS),
       env: envStatus,
       endpointLocked: !!env("MCP_PATH_TOKEN"),
