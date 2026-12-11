@@ -1,0 +1,7 @@
+# SMS Breezy MCP — Netlify configuration (functions-only site)
+[build]
+  functions = "netlify/functions"
+  publish = "public"
+
+[functions]
+  node_bundler = "esbuild"
