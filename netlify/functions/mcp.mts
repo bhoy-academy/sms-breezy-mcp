@@ -8,7 +8,7 @@
 // ============================================================================
 
 // ---------------------------- CONFIG ----------------------------------------
-const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.2.0" };
+const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.3.0" };
 
 const API_BASE = "https://api.breezy.hr/v3";
 
@@ -128,6 +128,23 @@ async function getCandidate(positionId: string, candidateId: string) {
   return api(`/company/${companyId()}/position/${positionId}/candidate/${candidateId}`);
 }
 
+// Stages do not live under the position. They live on the company's pipelines.
+// /company/{id}/pipelines returns an object keyed by pipeline id, and each
+// pipeline carries its stages in a `pipeline` array. Custom stages have numeric
+// ids (creation timestamps); the built-in ones are strings such as "applied",
+// "hired" and "disqualified".
+function shapePipeline(p: any) {
+  return {
+    pipeline_id: p?._id,
+    pipeline_name: p?.name,
+    stages: (Array.isArray(p?.pipeline) ? p.pipeline : []).map((s: any) => ({
+      id: s?.id,
+      name: s?.name,
+      type: s?.type?.id ?? s?.type ?? null,
+    })),
+  };
+}
+
 // ------------------------------ TOOLS ---------------------------------------
 const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
 
@@ -165,43 +182,41 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_stages",
       description:
-        "List the pipeline stages for one position, with the stage id and name. You need a stage id to move a candidate. Breezy has moved this endpoint around, so this tries a few paths and reports which one worked.",
+        "List the pipeline stages for one position, with the stage id and name. You need a stage id to move a candidate. Stages belong to the company's pipeline, not to the position, so this looks up the position's pipeline and reads its stages.",
       inputSchema: {
         type: "object",
         properties: {
           position_id: { type: "string", description: "The Breezy position id." },
           pipeline_id: {
             type: "string",
-            description: "Optional. The pipeline id from breezy_positions, which makes the lookup more reliable.",
+            description: "Optional. The pipeline id, which skips the position lookup.",
           },
         },
-        required: ["position_id"],
       },
     },
     run: async (args: any) => {
       const cid = companyId();
-      const paths = [
-        `/company/${cid}/position/${args.position_id}/pipeline`,
-        `/company/${cid}/position/${args.position_id}/stages`,
-        args?.pipeline_id ? `/company/${cid}/pipeline/${args.pipeline_id}` : null,
-        `/company/${cid}/pipelines`,
-      ].filter(Boolean) as string[];
 
-      const attempts: any[] = [];
-      for (const p of paths) {
-        const r = await api(p);
-        attempts.push({ path: p, status: r.status });
-        if (!r.ok) continue;
-        const stages = r.data?.stages || (Array.isArray(r.data) ? r.data : null);
-        if (Array.isArray(stages)) {
-          return {
-            source: p,
-            stages: stages.map((s: any) => ({ id: s._id || s.id, name: s.name, type: s.type })),
-          };
-        }
-        return { source: p, raw: r.data };
+      let pipelineId = String(args?.pipeline_id || "").trim();
+      if (!pipelineId && args?.position_id) {
+        const pos = await api(`/company/${cid}/position/${args.position_id}`);
+        if (!pos.ok) return { httpStatus: pos.status, error: pos.data };
+        pipelineId = String(pos.data?.pipeline_id || "").trim();
       }
-      return { error: "No stage endpoint responded", attempts };
+
+      const r = await api(`/company/${cid}/pipelines`);
+      if (!r.ok) return { httpStatus: r.status, error: r.data };
+
+      const all = r.data && typeof r.data === "object" && !Array.isArray(r.data) ? r.data : {};
+      const chosen = pipelineId ? (all as any)[pipelineId] : null;
+      if (chosen) return shapePipeline(chosen);
+
+      return {
+        note: pipelineId
+          ? `Pipeline ${pipelineId} was not in the company's pipeline list, so all of them are below.`
+          : "No pipeline id was given or resolved, so all of them are below.",
+        pipelines: Object.values(all).map(shapePipeline),
+      };
     },
   },
 
@@ -235,7 +250,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
           name: c.name,
           email: c.email_address || c.email,
           stage: st,
-          stage_id: c.stage?._id || c.stage_id,
+          stage_id: c.stage?._id || c.stage?.id || c.stage_id,
           scored_count: o.scored_count,
           score_percent: o.score_percent,
           verdict: verdict(o.score_percent, o.scored_count, st).action,
@@ -290,7 +305,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
         candidate_id: args.candidate_id,
         name: c.name,
         stage: st,
-        stage_id: c.stage?._id || c.stage_id,
+        stage_id: c.stage?._id || c.stage?.id || c.stage_id,
         scored_count: o.scored_count,
         score_percent: o.score_percent,
         ratings: o.ratings,
@@ -334,7 +349,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
             candidate_id: c._id || c.id,
             name: c.name,
             stage: st,
-            stage_id: c.stage?._id || c.stage_id,
+            stage_id: c.stage?._id || c.stage?.id || c.stage_id,
             scored_count: o.scored_count,
             score_percent: o.score_percent,
             action: v.action,
@@ -387,23 +402,43 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
         properties: {
           position_id: { type: "string" },
           candidate_id: { type: "string" },
-          stage_id: { type: "string", description: "The destination stage id, from breezy_stages." },
+          stage_id: {
+            type: "string",
+            description:
+              "The destination stage id from breezy_stages. Custom stages have numeric ids; pass them as a string and they are sent to Breezy as numbers.",
+          },
         },
         required: ["position_id", "candidate_id", "stage_id"],
       },
     },
     run: async (args: any) => {
-      const r = await api(
-        `/company/${companyId()}/position/${args.position_id}/candidate/${args.candidate_id}/stage`,
-        undefined,
-        {
+      const cid = companyId();
+
+      // Breezy stores custom stage ids as numbers (creation timestamps) and the
+      // built-in ones as strings. Send each back in the shape Breezy keeps it.
+      const raw = String(args?.stage_id ?? "").trim();
+      if (!raw) return { moved: false, error: "stage_id is required" };
+      const stageId: any = /^\d+$/.test(raw) ? Number(raw) : raw;
+
+      const base = `/company/${cid}/position/${args.position_id}/candidate/${args.candidate_id}`;
+      const attempts: any[] = [];
+      for (const path of [`${base}/stage`, base]) {
+        const r = await api(path, undefined, {
           method: "PUT",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ stage_id: args.stage_id }),
-        },
-      );
-      if (!r.ok) return { httpStatus: r.status, error: r.data };
-      return { moved: true, httpStatus: r.status, data: r.data };
+          body: JSON.stringify({ stage_id: stageId }),
+        });
+        attempts.push({ path, status: r.status });
+        if (r.ok) {
+          return { moved: true, path, stage_id: stageId, httpStatus: r.status, data: r.data };
+        }
+      }
+      return {
+        moved: false,
+        error: "No stage update endpoint accepted the change",
+        stage_id: stageId,
+        attempts,
+      };
     },
   },
 };
