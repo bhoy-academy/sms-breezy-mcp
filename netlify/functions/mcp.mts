@@ -8,7 +8,7 @@
 // ============================================================================
 
 // ---------------------------- CONFIG ----------------------------------------
-const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.3.0" };
+const SERVER_INFO = { name: "sms-breezy-mcp", version: "1.4.0" };
 
 const API_BASE = "https://api.breezy.hr/v3";
 
@@ -25,6 +25,12 @@ const PASS_MARK = 70;
 // last considered, so scoring them again would drag hired and rejected people
 // back into the pipeline. See SAFETY.md.
 const TERMINAL_STAGES = new Set(["hired", "disqualified", "holding"]);
+
+// Stages a score must never move anyone out of, because a person decides there.
+// Candidate Review sits directly before Hired, so without this a good score
+// tells the connector to hire somebody. Hiring is the team's call, made in a
+// meeting, and no number gets to make it.
+const DECISION_STAGES = new Set(["candidate review"]);
 // ----------------------------------------------------------------------------
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -105,10 +111,17 @@ function stageName(c: any): string {
 }
 
 function verdict(pct: number | null, scoredCount: number, stage: string) {
-  if (TERMINAL_STAGES.has(stage.trim().toLowerCase())) {
+  const s = stage.trim().toLowerCase();
+  if (TERMINAL_STAGES.has(s)) {
     return {
       action: "skip",
       why: `${stage} is an end state. Nobody is moved out of it by score; that is a decision for the Monday review.`,
+    };
+  }
+  if (DECISION_STAGES.has(s)) {
+    return {
+      action: "decide",
+      why: `${stage} is where the team decides, and the next stage is Hired. Nobody is hired on a score. Bring this candidate to the meeting.`,
     };
   }
   if (scoredCount === 0 || pct === null) {
@@ -285,7 +298,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_candidate_score",
       description:
-        "A candidate's overall rating as a percentage, and whether it clears the school's 70 percent bar. Breezy's scale runs very poor 0, poor 25, neutral 50, thumbs up 75, two thumbs up 100, averaged across everyone who rated. Returns 'wait' when nobody has rated, and 'skip' when the candidate is in an end state.",
+        "A candidate's overall rating as a percentage, and whether it clears the school's 70 percent bar. Breezy's scale runs very poor 0, poor 25, neutral 50, thumbs up 75, two thumbs up 100, averaged across everyone who rated. Returns 'wait' when nobody has rated, 'decide' when the team has to meet, and 'skip' when the candidate is in an end state.",
       inputSchema: {
         type: "object",
         properties: {
@@ -319,7 +332,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_review_queue",
       description:
-        "Across every published position, list who is ready to advance, who should drop to Holding, and who is still waiting on a rating. Candidates already in Hired, Disqualified or Holding are reported separately and never proposed for a move. This is the one call to make on a daily run before moving anybody.",
+        "Across every published position, list who is ready to advance, who should drop to Holding, who is waiting on a rating, and who is sitting in Candidate Review waiting on the team's decision. Candidates already in Hired, Disqualified or Holding are reported separately and never proposed for a move. This is the one call to make on a daily run before moving anybody.",
       inputSchema: { type: "object", properties: {} },
     },
     run: async () => {
@@ -362,6 +375,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
         ready_to_advance: out.filter((x) => x.action === "advance"),
         ready_to_hold: out.filter((x) => x.action === "hold"),
         waiting_on_a_rating: out.filter((x) => x.action === "wait"),
+        needs_a_team_decision: out.filter((x) => x.action === "decide"),
         in_an_end_state: out.filter((x) => x.action === "skip"),
         errors,
       };
@@ -396,7 +410,7 @@ const TOOLS: Record<string, { def: any; run: (args: any) => Promise<any> }> = {
     def: {
       name: "breezy_move_candidate",
       description:
-        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Check breezy_review_queue first, and never move anyone whose action is skip or wait.",
+        "Move one candidate into a different pipeline stage. This is the only tool here that changes anything in Breezy. Moving a candidate fires that stage's automations, so the candidate may be emailed. Check breezy_review_queue first, and never move anyone whose action is skip, wait or decide.",
       inputSchema: {
         type: "object",
         properties: {
@@ -508,6 +522,7 @@ export default async (req: Request, context?: any) => {
       transport: "streamable-http (POST JSON-RPC to this path)",
       passMark: PASS_MARK,
       terminalStages: Array.from(TERMINAL_STAGES),
+      decisionStages: Array.from(DECISION_STAGES),
       tools: Object.keys(TOOLS),
       env: envStatus,
       endpointLocked: !!env("MCP_PATH_TOKEN"),
